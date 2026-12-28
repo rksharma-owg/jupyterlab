@@ -1,8 +1,8 @@
-name: "Fork preflight / macOS Tests"
+name: "Fork preflight / macOS 15 ARM64 Tests"
 
 on:
   push:
-    branches: [ci/sanitize-html-2.18.2]
+    branches: [ci/sanitize-html-2.18.2-macos-15]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
         python-version: ["3.15"]
       fail-fast: false
     timeout-minutes: 45
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       YARN_ENABLE_GLOBAL_CACHE: "1"
     steps:
