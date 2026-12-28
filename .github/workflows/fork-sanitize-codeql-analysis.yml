@@ -1,0 +1,135 @@
+# For most projects, this workflow file will not need changing; you simply need
+# to commit it to your repository.
+#
+# You may wish to alter this file to override the set of languages analyzed,
+# or to provide custom queries or build logic.
+name: "Fork preflight / CodeQL"
+
+on:
+  push:
+    branches: [ci/sanitize-html-2.18.2]
+
+permissions:
+  security-events:
+    write
+  actions: read
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    # Skip pushes to main when saving runner time, see skipped-tests.yml
+    if: ${{ vars.CI_SAVE_RUNNER_TIME != 'true' || github.event_name != 'push' }}
+    name: Analyze
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # Override automatic language detection by changing the below list
+        # Supported options are ['csharp', 'cpp', 'go', 'java', 'javascript', 'python']
+        language: ['javascript', 'python']
+        # Learn more...
+        # https://docs.github.com/en/github/finding-security-vulnerabilities-and-errors-in-your-code/configuring-code-scanning#overriding-automatic-language-detection
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+      with:
+        ref: 045f91e27811bf5a56dce4603a74ad498ac82b27
+        # We must fetch at least the immediate parents so that if this is
+        # a pull request then we can checkout the head.
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify exact contribution checkout
+      shell: bash
+      run: |
+        actual="$(git -C . rev-parse HEAD)"
+        echo "Tested source: $actual"
+        test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
+
+    # Initializes the CodeQL tools for scanning.
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v3
+      with:
+        languages: ${{ matrix.language }}
+        config-file: ./.github/codeql/codeql-config.yml
+
+        # If you wish to specify custom queries, you can do so here or in a config file.
+        # By default, queries listed here will override any specified in a config file.
+        # Prefix the list here with "+" to use these queries and those in the config file.
+        # queries: ./path/to/local/query, your-org/your-repo/queries@main
+
+    # Autobuild attempts to build any compiled languages  (C/C++, C#, or Java).
+    # If this step fails, then you should remove it and run the build manually (see below)
+    - name: Autobuild
+      uses: github/codeql-action/autobuild@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v3
+
+    # ℹ️ Command-line programs to run using the OS shell.
+    # 📚 https://git.io/JvXDl
+
+    # ✏️ If the Autobuild fails above, remove it and uncomment the following three lines
+    #    and modify them (or add more) to build your code if your project
+    #    uses a compiled language
+
+    #- run: |
+    #   make bootstrap
+    #   make release
+
+    - name: Perform CodeQL Analysis
+      id: analyze
+      uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v3
+      with:
+        # Code scanning needs GitHub Code Security in private forks
+        upload: ${{ github.repository == 'jupyterlab/jupyterlab' && 'always' || 'never' }}
+        upload-database: ${{ github.repository == 'jupyterlab/jupyterlab' }}
+
+    - name: Annotate CodeQL results
+      if: github.repository != 'jupyterlab/jupyterlab'
+      shell: python
+      env:
+        SARIF_OUTPUT: ${{ steps.analyze.outputs.sarif-output }}
+      run: |
+        import json, os, sys
+        from pathlib import Path
+
+        def escape_data(text):
+            return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+        def escape_property(text):
+            return escape_data(text).replace(':', '%3A').replace(',', '%2C')
+
+        critical, other = [], []
+        for sarif_file in Path(os.environ['SARIF_OUTPUT']).glob('*.sarif'):
+            for run in json.loads(sarif_file.read_text())['runs']:
+                tool = run['tool']
+                rules = {}
+                for component in [tool['driver'], *tool.get('extensions', [])]:
+                    for rule in component.get('rules', []):
+                        rules[rule['id']] = rule
+                for result in run['results']:
+                    rule_id = result['ruleId']
+                    rule = rules.get(rule_id, {})
+                    level = result.get('level') or rule.get('defaultConfiguration', {}).get('level')
+                    command = {'error': 'error', 'note': 'notice'}.get(level, 'warning')
+                    severity = float(rule.get('properties', {}).get('security-severity', 0))
+                    location = result['locations'][0]['physicalLocation']
+                    path = location['artifactLocation']['uri']
+                    line = location.get('region', {}).get('startLine', 1)
+                    file, title = escape_property(path), escape_property(rule_id)
+                    message = escape_data(f"{path}:{line}: {result['message']['text']}")
+                    annotation = f'file={file},line={line},title={title}::{message}'
+                    # Code scanning uses the CVSS scale, where 9.0 and above is critical
+                    if severity >= 9.0:
+                        critical.append(f'::error {annotation}')
+                    else:
+                        other.append(f'::{command} {annotation}')
+
+        # Critical results go first, because the runner shows only 10 annotations of each type
+        for annotation in critical + other:
+            print(annotation)
+        if critical:
+            sys.exit(f'{len(critical)} CodeQL results have a critical security severity')

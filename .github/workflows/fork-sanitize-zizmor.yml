@@ -1,0 +1,54 @@
+# Performs static analysis in GitHub actions with https://github.com/zizmorcore/zizmor
+name: "Fork preflight / GitHub Actions Security Analysis with zizmor 🌈"
+
+on:
+  push:
+    branches: [ci/sanitize-html-2.18.2]
+
+permissions: {}
+
+jobs:
+  zizmor:
+    name: zizmor pinned via PyPI
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write # Required for upload-sarif (used by zizmor-action) to upload SARIF files.
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 045f91e27811bf5a56dce4603a74ad498ac82b27
+          persist-credentials: false
+      - name: Verify exact contribution checkout
+        shell: bash
+        run: |
+          actual="$(git -C . rev-parse HEAD)"
+          echo "Tested source: $actual"
+          test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+
+      - name: Run zizmor 🌈
+        if: github.repository == 'jupyterlab/jupyterlab'
+        # Check zizmor version is aligned with the one in .pre-commit-config.yaml
+        run: uvx zizmor@1.31.1 --format=sarif . > results.sarif
+        # Note: we are not passing GitHub token here, so it runs in offline mode;
+        # online mode is known to exhaust Github rate limits due to extensive
+        # GitHub API calls, see https://github.com/zizmorcore/zizmor/issues/278 and
+        # https://grafana.com/blog/how-to-detect-vulnerable-github-actions-at-scale-with-zizmor/
+        # This means that some checks like imposter-commits and ref-confusion will not run.
+
+      - name: Upload SARIF file
+        if: github.repository == 'jupyterlab/jupyterlab'
+        uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+        with:
+          sarif_file: results.sarif
+          category: zizmor
+
+      - name: Run zizmor 🌈 with annotations
+        # Code scanning needs GitHub Code Security in private forks
+        if: github.repository != 'jupyterlab/jupyterlab'
+        run: uvx zizmor@1.33.1 --format=github .

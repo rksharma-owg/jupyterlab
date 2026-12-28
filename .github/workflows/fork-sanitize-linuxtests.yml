@@ -1,0 +1,246 @@
+name: "Fork preflight / Linux Tests"
+
+on:
+  push:
+    branches: [ci/sanitize-html-2.18.2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  setup:
+    name: List the Linux jobs
+    # When saving runner time, test a push to main only when it changes dependencies,
+    # so that pull requests find their caches on main. See skipped-tests.yml
+    if: >-
+      ${{
+        vars.CI_SAVE_RUNNER_TIME != 'true' ||
+        github.event_name != 'push' ||
+        contains(toJSON(github.event.commits), 'yarn.lock') ||
+        contains(toJSON(github.event.commits), 'pyproject.toml')
+      }}
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: 045f91e27811bf5a56dce4603a74ad498ac82b27
+          sparse-checkout: scripts/ci_linux_matrix.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify exact contribution checkout
+        shell: bash
+        run: |
+          actual="$(git -C . rev-parse HEAD)"
+          echo "Tested source: $actual"
+          test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
+
+      - name: List the jobs
+        id: matrix
+        env:
+          JOBS: ${{ github.event_name == 'workflow_dispatch' && (inputs.jobs || 'all') || (vars.CI_SAVE_RUNNER_TIME == 'true' && 'main' || 'all') }}
+        run: python scripts/ci_linux_matrix.py "${JOBS}" >> "${GITHUB_OUTPUT}"
+
+  linuxtests:
+    name: Linux (${{ matrix.group }}, ${{ matrix.python-version }})
+    needs: setup
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /home/runner/pw-browsers
+      YARN_ENABLE_GLOBAL_CACHE: "1"
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.setup.outputs.matrix) }}
+      fail-fast: false
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: 045f91e27811bf5a56dce4603a74ad498ac82b27
+          persist-credentials: false
+      - name: Verify exact contribution checkout
+        shell: bash
+        run: |
+          actual="$(git -C . rev-parse HEAD)"
+          echo "Tested source: $actual"
+          test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
+
+      - name: Base Setup
+        uses: jupyterlab/maintainer-tools/.github/actions/base-setup@671111fac0b243881046be79ceaec7f7072f7089 # v1.3.0
+        with:
+          python_package_manager: "uv pip"
+
+      - name: Find out Playwright version
+        id: pw-version
+        run: |
+          set -e
+          PW_VERSION=$(grep -m1 '^"playwright@npm:' yarn.lock)
+          echo "Playwright version: $PW_VERSION"
+          echo "version=$PW_VERSION" >> $GITHUB_OUTPUT
+
+      - name: Restore Playwright browsers cache
+        if: ${{ github.event_name != 'release' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] v5 cache is disabled for release-triggered runs
+        id: playwright-cache
+        with:
+          path: /home/runner/pw-browsers
+          key: ${{ runner.os }}-playwright-${{ steps.pw-version.outputs.version }}
+
+      - name: Restore ${{ matrix.group }} cache
+        if: ${{ matrix.cache-path && github.event_name != 'release' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] v5 cache is disabled for release-triggered runs
+        with:
+          path: ${{ matrix.cache-path }}
+          key: |-
+            ${{ matrix.group }}-${{ runner.os }}-${{ matrix.python-version  }}
+
+      - name: Install dependencies
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          bash ./scripts/ci_install.sh
+
+      - name: Run test ${{ matrix.group }}
+        env:
+          GROUP: ${{ matrix.group }}
+          JLAB_BROWSER_TYPE: firefox
+        run: |
+          bash ./scripts/ci_script.sh
+
+      - name: Upload ${{ matrix.group }} results
+        if: ${{ matrix.upload-output && always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.group }} ${{ github.run_number }}
+          path: |
+            ./build/${{ matrix.group }}_output
+
+  test_minimum_versions:
+    # Skips the events that setup skips
+    needs: setup
+    if: ${{ inputs.jobs != 'skipped' }}
+    name: Test Minimum Versions
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      YARN_ENABLE_GLOBAL_CACHE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: 045f91e27811bf5a56dce4603a74ad498ac82b27
+          persist-credentials: false
+      - name: Verify exact contribution checkout
+        shell: bash
+        run: |
+          actual="$(git -C . rev-parse HEAD)"
+          echo "Tested source: $actual"
+          test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
+      - name: Base Setup
+        uses: jupyterlab/maintainer-tools/.github/actions/base-setup@671111fac0b243881046be79ceaec7f7072f7089 # v1.3.0
+        with:
+          python_version: "3.11"
+          dependency_type: minimum
+          python_package_manager: "uv pip"
+      - name: Install dependencies
+        run: |
+          bash ./scripts/ci_install.sh
+      - name: Run the unit tests
+        run: pytest -vv || pytest -vv --lf
+
+  make_sdist:
+    # Skip pushes and pull requests when saving runner time, see skipped-tests.yml
+    if: ${{ vars.CI_SAVE_RUNNER_TIME != 'true' || (github.event_name != 'push' && github.event_name != 'pull_request') }}
+    name: Make SDist
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      YARN_ENABLE_GLOBAL_CACHE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: 045f91e27811bf5a56dce4603a74ad498ac82b27
+          persist-credentials: false
+      - name: Verify exact contribution checkout
+        shell: bash
+        run: |
+          actual="$(git -C . rev-parse HEAD)"
+          echo "Tested source: $actual"
+          test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
+      - name: Base Setup
+        uses: jupyterlab/maintainer-tools/.github/actions/base-setup@671111fac0b243881046be79ceaec7f7072f7089 # v1.3.0
+        with:
+          python_package_manager: "uv pip"
+      - name: Install dependencies
+        run: |
+          bash ./scripts/ci_install.sh
+      - name: Build SDist
+        run: |
+          pip install build
+          python -m build --sdist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "sdist"
+          path: dist/*.tar.gz
+
+  test_sdist:
+    runs-on: ubuntu-latest
+    needs: [make_sdist]
+    name: Install from SDist and Test
+    timeout-minutes: 20
+    steps:
+      - name: Base Setup
+        uses: jupyterlab/maintainer-tools/.github/actions/base-setup@671111fac0b243881046be79ceaec7f7072f7089 # v1.3.0
+      - name: Download sdist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: "sdist"
+          path: "sdist"
+      - name: Install From SDist
+        run: |
+          set -ex
+          cd sdist
+          mkdir test
+          tar --strip-components=1 -zxvf *.tar.gz -C ./test
+          cd test
+          pip install -e .[dev,test]
+          pip install pytest-github-actions-annotate-failures
+      - name: Run Test
+        run: |
+          cd sdist/test
+          pytest -vv || pytest -vv --lf
+
+  check_links:
+    # Skips the events that setup skips
+    needs: setup
+    if: ${{ inputs.jobs != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: 045f91e27811bf5a56dce4603a74ad498ac82b27
+          persist-credentials: false
+      - name: Verify exact contribution checkout
+        shell: bash
+        run: |
+          actual="$(git -C . rev-parse HEAD)"
+          echo "Tested source: $actual"
+          test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
+      - uses: jupyterlab/maintainer-tools/.github/actions/base-setup@671111fac0b243881046be79ceaec7f7072f7089 # v1.3.0
+      - run: |
+          node scripts/ci_skip_lib_check.js
+          pip install -vv --group builder
+          jlpm
+          jlpm build:packages
+          jlpm docs
+      - uses: jupyterlab/maintainer-tools/.github/actions/check-links@671111fac0b243881046be79ceaec7f7072f7089 # v1.3.0
+        with:
+          ignore_glob: "docs/api packages/ui-components/docs/source/ui_components.rst images"
+          ignore_links: "https?://.* .*/images/[\\w-]+.png"
