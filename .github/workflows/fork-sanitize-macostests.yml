@@ -1,8 +1,8 @@
-name: "Fork preflight / macOS 15 ARM64 Tests"
+name: "Fork preflight / Xcode 27 macOS ARM64 Tests"
 
 on:
   push:
-    branches: [ci/sanitize-html-2.18.2-macos-15]
+    branches: [ci/sanitize-html-2.18.2-xcode-27]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
         python-version: ["3.15"]
       fail-fast: false
     timeout-minutes: 45
-    runs-on: macos-15
+    runs-on: xcode-27
     env:
       YARN_ENABLE_GLOBAL_CACHE: "1"
     steps:
@@ -36,6 +36,9 @@ jobs:
         run: |
           actual="$(git -C . rev-parse HEAD)"
           echo "Tested source: $actual"
+          sw_vers
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = arm64
           test "$actual" = "045f91e27811bf5a56dce4603a74ad498ac82b27"
 
       - name: Base Setup
